@@ -28,7 +28,6 @@
 #include <dev/usb/usb.h>
 #include <dev/usb/usbdi.h>
 #include <dev/usb/usbdi_util.h>
-#include <dev/usb/usb_device.h>
 
 #include <dev/sound/pcm/sound.h>
 
@@ -235,15 +234,16 @@ fifine_play_callback(struct usb_xfer *xfer, usb_error_t error)
 
 	switch (USB_GET_STATE(xfer)) {
 	case USB_ST_TRANSFERRED:
+	case USB_ST_SETUP:
+tr_setup:
 		if (ch->pcm_ch != NULL && ch->running && !sc->sc_detaching) {
 			FIFINE_UNLOCK(sc);
 			chn_intr(ch->pcm_ch);
 			FIFINE_LOCK(sc);
 		}
-		/* FALLTHROUGH */
 
-	case USB_ST_SETUP:
-		if (!ch->running || sc->sc_detaching || ch->buf == NULL)
+		if (!ch->running || sc->sc_detaching || ch->buf == NULL ||
+		    ch->bufsize == 0)
 			return;
 
 		/*
@@ -252,8 +252,12 @@ fifine_play_callback(struct usb_xfer *xfer, usb_error_t error)
 		 *  - Alt 2 (24-bit stereo): 48 * 6 = 288 bytes/frame
 		 */
 		frame_bytes = (ch->rate / 1000) * ch->bytes_per_frame;
+		usbd_xfer_set_frames(xfer, FIFINE_NFRAMES);
 		pc = usbd_xfer_get_frame(xfer, 0);
 		offset = 0;
+
+		if (ch->ptr >= ch->bufsize)
+			ch->ptr = 0;
 
 		for (i = 0; i < FIFINE_NFRAMES; i++) {
 			n = frame_bytes;
@@ -273,7 +277,6 @@ fifine_play_callback(struct usb_xfer *xfer, usb_error_t error)
 			}
 		}
 
-		usbd_xfer_set_frames(xfer, FIFINE_NFRAMES);
 		usbd_transfer_submit(xfer);
 		break;
 
@@ -283,7 +286,7 @@ fifine_play_callback(struct usb_xfer *xfer, usb_error_t error)
 			FIFINE_DPRINTF(sc, "play xfer error: %s\n",
 			    usbd_errstr(error));
 			if (ch->running && !sc->sc_detaching)
-				usbd_transfer_submit(xfer);
+				goto tr_setup;
 		}
 		break;
 	}
@@ -298,35 +301,44 @@ fifine_rec_callback(struct usb_xfer *xfer, usb_error_t error)
 	struct fifine_chan *ch = usbd_xfer_softc(xfer);
 	struct fifine_softc *sc = ch->sc;
 	struct usb_page_cache *pc;
-	uint32_t frame_max, offset, flen, chunk, n;
+	uint32_t frame_max, offset0, offset1, flen, chunk, n;
 	int i, nframes;
 
 	FIFINE_LOCK_ASSERT(sc);
 
 	switch (USB_GET_STATE(xfer)) {
 	case USB_ST_TRANSFERRED:
-		if (ch->running && !sc->sc_detaching && ch->buf != NULL) {
+		if (ch->running && !sc->sc_detaching && ch->buf != NULL &&
+		    ch->bufsize > 0) {
 			pc = usbd_xfer_get_frame(xfer, 0);
 			usbd_xfer_status(xfer, NULL, NULL, &nframes, NULL);
 			frame_max = usbd_xfer_max_framelen(xfer);
-			offset = 0;
+			offset0 = 0;
+
+			if (ch->ptr >= ch->bufsize)
+				ch->ptr = 0;
 
 			for (i = 0; i < nframes; i++) {
+				offset1 = offset0;
 				flen = usbd_xfer_frame_len(xfer, i);
+				if (flen > frame_max)
+					flen = frame_max;
+				if (ch->bytes_per_frame > 0)
+					flen -= flen % ch->bytes_per_frame;
 				n = flen;
 				while (n > 0) {
 					chunk = ch->bufsize - ch->ptr;
 					if (chunk > n)
 						chunk = n;
-					usbd_copy_out(pc, offset,
+					usbd_copy_out(pc, offset1,
 					    ch->buf + ch->ptr, chunk);
 					ch->ptr += chunk;
 					if (ch->ptr >= ch->bufsize)
 						ch->ptr = 0;
-					offset += chunk;
+					offset1 += chunk;
 					n -= chunk;
 				}
-				offset += frame_max - flen;
+				offset0 += frame_max;
 			}
 
 			if (ch->pcm_ch != NULL) {
@@ -338,14 +350,15 @@ fifine_rec_callback(struct usb_xfer *xfer, usb_error_t error)
 		/* FALLTHROUGH */
 
 	case USB_ST_SETUP:
+tr_setup:
 		if (!ch->running || sc->sc_detaching)
 			return;
 
 		frame_max = usbd_xfer_max_framelen(xfer);
+		usbd_xfer_set_frames(xfer, FIFINE_NFRAMES);
 		for (i = 0; i < FIFINE_NFRAMES; i++)
 			usbd_xfer_set_frame_len(xfer, i, frame_max);
 
-		usbd_xfer_set_frames(xfer, FIFINE_NFRAMES);
 		usbd_transfer_submit(xfer);
 		break;
 
@@ -355,7 +368,7 @@ fifine_rec_callback(struct usb_xfer *xfer, usb_error_t error)
 			FIFINE_DPRINTF(sc, "rec xfer error: %s\n",
 			    usbd_errstr(error));
 			if (ch->running && !sc->sc_detaching)
-				usbd_transfer_submit(xfer);
+				goto tr_setup;
 		}
 		break;
 	}
@@ -370,9 +383,11 @@ fifine_chan_configure_locked_free(struct fifine_softc *sc,
     usb_callback_t *cb, uint8_t dir_flag)
 {
 	struct usb_config cfg[FIFINE_NBUFS];
+	struct usb_xfer *tmp_xfer[FIFINE_NBUFS];
 	uint8_t ifaces[1];
 	uint32_t maxpkt, rate;
-	uint8_t alt, running;
+	uint8_t alt, running, need_teardown;
+	int idle_alt0;
 	usb_error_t err;
 	int i;
 
@@ -382,14 +397,25 @@ fifine_chan_configure_locked_free(struct fifine_softc *sc,
 		return;
 	}
 	running = ch->running;
-	alt = running ? ch->alt : FIFINE_ALT_ZERO;
+	idle_alt0 = sc->sc_idle_alt0;
+	alt = running ? ch->alt : (idle_alt0 ? FIFINE_ALT_ZERO : ch->active_alt);
 	rate = ch->rate;
+	need_teardown = ((!running && idle_alt0 && ch->active_alt != FIFINE_ALT_ZERO) ||
+	    (running && ch->active_alt != alt));
+
+	if (need_teardown) {
+		for (i = 0; i < FIFINE_NBUFS; i++) {
+			tmp_xfer[i] = ch->xfer[i];
+			ch->xfer[i] = NULL;
+		}
+		ch->active_alt = FIFINE_ALT_ZERO;
+		ch->active_rate = 0;
+	}
 	FIFINE_UNLOCK(sc);
 
-	/* Tear down old USB transfers if we are stopping or switching alt */
-	if (!running || ch->active_alt != alt) {
-		usbd_transfer_unsetup(ch->xfer, FIFINE_NBUFS);
-		ch->active_alt = FIFINE_ALT_ZERO;
+	/* Tear down old USB transfers if stopping (idle_alt0) or switching alt */
+	if (need_teardown) {
+		usbd_transfer_unsetup(tmp_xfer, FIFINE_NBUFS);
 
 		err = usbd_set_alt_interface_index(sc->sc_udev, iface, alt);
 		if (err != USB_ERR_NORMAL_COMPLETION) {
@@ -403,11 +429,15 @@ fifine_chan_configure_locked_free(struct fifine_softc *sc,
 	if (!running)
 		return;
 
-	/* Configure endpoint sampling frequency via UAC 1.0 SET_CUR */
-	err = fifine_uac_set_rate(sc, ep, rate);
-	if (err != USB_ERR_NORMAL_COMPLETION) {
-		FIFINE_DPRINTF(sc, "SET_CUR rate %u on ep 0x%02x failed: %s\n",
-		    rate, ep, usbd_errstr(err));
+	/* Configure endpoint sampling frequency via UAC 1.0 SET_CUR when needed */
+	if (ch->active_alt != alt || ch->active_rate != rate) {
+		err = fifine_uac_set_rate(sc, ep, rate);
+		if (err != USB_ERR_NORMAL_COMPLETION) {
+			FIFINE_DPRINTF(sc,
+			    "SET_CUR rate %u on ep 0x%02x failed: %s\n",
+			    rate, ep, usbd_errstr(err));
+		}
+		ch->active_rate = rate;
 	}
 
 	/* Allocate transfers if not already set up for this alt setting */
@@ -421,6 +451,7 @@ fifine_chan_configure_locked_free(struct fifine_softc *sc,
 		}
 
 		memset(cfg, 0, sizeof(cfg));
+		memset(tmp_xfer, 0, sizeof(tmp_xfer));
 		for (i = 0; i < FIFINE_NBUFS; i++) {
 			cfg[i].type = UE_ISOCHRONOUS;
 			cfg[i].endpoint = ep;
@@ -432,7 +463,7 @@ fifine_chan_configure_locked_free(struct fifine_softc *sc,
 		}
 
 		ifaces[0] = iface;
-		err = usbd_transfer_setup(sc->sc_udev, ifaces, ch->xfer,
+		err = usbd_transfer_setup(sc->sc_udev, ifaces, tmp_xfer,
 		    cfg, FIFINE_NBUFS, ch, &sc->sc_mtx);
 		if (err != USB_ERR_NORMAL_COMPLETION) {
 			device_printf(sc->sc_dev,
@@ -440,13 +471,25 @@ fifine_chan_configure_locked_free(struct fifine_softc *sc,
 			    ep, usbd_errstr(err));
 			return;
 		}
+
+		FIFINE_LOCK(sc);
+		if (sc->sc_detaching) {
+			FIFINE_UNLOCK(sc);
+			usbd_transfer_unsetup(tmp_xfer, FIFINE_NBUFS);
+			return;
+		}
+		for (i = 0; i < FIFINE_NBUFS; i++)
+			ch->xfer[i] = tmp_xfer[i];
 		ch->active_alt = alt;
+		FIFINE_UNLOCK(sc);
 	}
 
 	FIFINE_LOCK(sc);
 	if (ch->running && !sc->sc_detaching) {
-		for (i = 0; i < FIFINE_NBUFS; i++)
-			usbd_transfer_start(ch->xfer[i]);
+		for (i = 0; i < FIFINE_NBUFS; i++) {
+			if (ch->xfer[i] != NULL)
+				usbd_transfer_start(ch->xfer[i]);
+		}
 	}
 	FIFINE_UNLOCK(sc);
 }
@@ -515,6 +558,8 @@ fifine_chan_start(struct fifine_softc *sc, struct fifine_chan *ch)
 {
 	FIFINE_LOCK(sc);
 	if (!sc->sc_detaching) {
+		if (ch->pcm_buf != NULL && ch->pcm_buf->bufsize > 0)
+			ch->bufsize = ch->pcm_buf->bufsize;
 		ch->ptr = 0;
 		ch->running = 1;
 		taskqueue_enqueue(sc->sc_tq, &ch->cfg_task);
@@ -618,6 +663,7 @@ fifine_hid_callback(struct usb_xfer *xfer, usb_error_t error)
 		/* FALLTHROUGH */
 
 	case USB_ST_SETUP:
+tr_setup:
 		if (sc->sc_detaching)
 			return;
 		usbd_xfer_set_frame_len(xfer, 0, FIFINE_HID_REPORT_LEN);
@@ -627,7 +673,7 @@ fifine_hid_callback(struct usb_xfer *xfer, usb_error_t error)
 	default:
 		if (error != USB_ERR_CANCELLED && !sc->sc_detaching) {
 			usbd_xfer_set_stall(xfer);
-			usbd_transfer_submit(xfer);
+			goto tr_setup;
 		}
 		break;
 	}
@@ -641,6 +687,8 @@ fifine_sysctl_sidetone_mute(SYSCTL_HANDLER_ARGS)
 {
 	struct fifine_softc *sc = arg1;
 	int val, err;
+
+	(void)arg2;
 
 	FIFINE_LOCK(sc);
 	val = sc->sc_mix.side_mute;
@@ -663,6 +711,8 @@ fifine_sysctl_sidetone_vol(SYSCTL_HANDLER_ARGS)
 {
 	struct fifine_softc *sc = arg1;
 	int val, err;
+
+	(void)arg2;
 
 	FIFINE_LOCK(sc);
 	val = sc->sc_mix.side_vol;
@@ -693,6 +743,9 @@ fifine_init_sysctls(struct fifine_softc *sc)
 
 	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "debug",
 	    CTLFLAG_RW, &sc->sc_debug, 0, "Enable debug logging");
+	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "idle_alt0",
+	    CTLFLAG_RW, &sc->sc_idle_alt0, 1,
+	    "Switch streaming interfaces to zero-bandwidth Alt 0 when idle");
 	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "hid_buttons",
 	    CTLFLAG_RW, &sc->sc_hid_enabled, 1,
 	    "Enable inline headset HID volume/mute/media buttons");
@@ -740,6 +793,7 @@ fifine_usb_attach(device_t dev)
 	sc->sc_dev = dev;
 	sc->sc_udev = uaa->device;
 	sc->sc_hid_enabled = 1;
+	sc->sc_idle_alt0 = 1;
 	sc->sc_detaching = 0;
 
 	mtx_init(&sc->sc_mtx, "fifine_usb", NULL, MTX_DEF);
@@ -822,11 +876,16 @@ fifine_usb_attach(device_t dev)
 	}
 	device_set_ivars(sc->sc_pcm_dev, sc);
 
+#if __FreeBSD_version >= 1500018 || \
+    (__FreeBSD_version >= 1401501 && __FreeBSD_version < 1500000)
+	bus_attach_children(dev);
+#else
 	if (bus_generic_attach(dev) != 0) {
 		device_printf(dev, "failed to attach child pcm device\n");
 		fifine_usb_detach(dev);
 		return (ENXIO);
 	}
+#endif
 
 	device_printf(dev,
 	    "Fifine Headset (3142:0080) ready: Play 48kHz 16/24-bit 2ch, "

@@ -65,16 +65,21 @@ fifine_chan_init(kobj_t obj __unused, void *devinfo, struct snd_dbuf *b,
 	struct fifine_chan *ch;
 
 	ch = (dir == PCMDIR_PLAY) ? &sc->sc_play : &sc->sc_rec;
-	ch->pcm_ch = c;
-	ch->pcm_buf = b;
-	ch->bufsize = FIFINE_PCM_BUFSIZE;
-	ch->buf = malloc(ch->bufsize, M_DEVBUF, M_WAITOK | M_ZERO);
+	ch->buf_maxsize = FIFINE_PCM_BUFSIZE;
+	ch->buf = malloc(ch->buf_maxsize, M_DEVBUF, M_WAITOK | M_ZERO);
 
-	if (sndbuf_setup(b, ch->buf, ch->bufsize) != 0) {
+	if (sndbuf_setup(b, ch->buf, ch->buf_maxsize) != 0) {
 		free(ch->buf, M_DEVBUF);
 		ch->buf = NULL;
 		return (NULL);
 	}
+
+	FIFINE_LOCK(sc);
+	ch->pcm_ch = c;
+	ch->pcm_buf = b;
+	ch->bufsize = b->bufsize;
+	ch->ptr = 0;
+	FIFINE_UNLOCK(sc);
 
 	return (ch);
 }
@@ -83,15 +88,21 @@ static int
 fifine_chan_free(kobj_t obj __unused, void *data)
 {
 	struct fifine_chan *ch = data;
+	uint8_t *buf;
 
 	fifine_chan_stop(ch->sc, ch);
 
-	if (ch->buf != NULL) {
-		free(ch->buf, M_DEVBUF);
-		ch->buf = NULL;
-	}
+	FIFINE_LOCK(ch->sc);
+	buf = ch->buf;
+	ch->buf = NULL;
+	ch->bufsize = 0;
+	ch->ptr = 0;
 	ch->pcm_ch = NULL;
 	ch->pcm_buf = NULL;
+	FIFINE_UNLOCK(ch->sc);
+
+	if (buf != NULL)
+		free(buf, M_DEVBUF);
 
 	return (0);
 }
@@ -130,23 +141,37 @@ static uint32_t
 fifine_chan_setblocksize(kobj_t obj __unused, void *data, uint32_t blocksize)
 {
 	struct fifine_chan *ch = data;
-	uint32_t blksz, blkcnt;
+	uint32_t unit, blksz, blkcnt;
 
 	/* Align blocksize to 8ms USB transfer granularity */
-	blksz = (ch->rate / 1000) * ch->bytes_per_frame * FIFINE_NFRAMES;
-	if (blksz == 0)
-		blksz = 1536;
-	if (blocksize > blksz)
-		blksz = (blocksize / blksz) * blksz;
-	if (blksz > ch->bufsize / 2)
-		blksz = ch->bufsize / 2;
+	unit = (ch->rate / 1000) * ch->bytes_per_frame * FIFINE_NFRAMES;
+	if (unit == 0)
+		unit = 1536;
 
-	blkcnt = ch->bufsize / blksz;
+	blksz = unit;
+	if (blocksize > unit)
+		blksz = (blocksize / unit) * unit;
+	if (blksz > ch->buf_maxsize / 2)
+		blksz = ((ch->buf_maxsize / 2) / unit) * unit;
+	if (blksz < unit)
+		blksz = unit;
+
+	blkcnt = ch->buf_maxsize / blksz;
 	if (blkcnt < 2)
 		blkcnt = 2;
 
 	(void)sndbuf_resize(ch->pcm_buf, blkcnt, blksz);
-	return (sndbuf_getblksz(ch->pcm_buf));
+
+	/*
+	 * Keep ch->bufsize strictly equal to snd_dbuf->bufsize so USB
+	 * callbacks wrap at the exact same boundary as sound(4) chn_dmaupdate.
+	 */
+	FIFINE_LOCK(ch->sc);
+	ch->bufsize = ch->pcm_buf->bufsize;
+	ch->ptr = 0;
+	FIFINE_UNLOCK(ch->sc);
+
+	return (ch->pcm_buf->blksz);
 }
 
 static int
@@ -179,7 +204,7 @@ fifine_chan_getptr(kobj_t obj __unused, void *data)
 	uint32_t ptr;
 
 	FIFINE_LOCK(ch->sc);
-	ptr = ch->ptr;
+	ptr = (ch->bufsize > 0 && ch->ptr < ch->bufsize) ? ch->ptr : 0;
 	FIFINE_UNLOCK(ch->sc);
 
 	return (ptr);
@@ -248,6 +273,14 @@ fifine_mixer_set(struct snd_mixer *m, unsigned dev, unsigned left,
 		break;
 
 	case SOUND_MIXER_MONITOR:
+		if (!sc->sc_mix.side_inited) {
+			/*
+			 * FreeBSD mixer_init() applies a 75% default to
+			 * SOUND_MIXER_MONITOR; keep sidetone muted on attach.
+			 */
+			sc->sc_mix.side_inited = 1;
+			left = 0;
+		}
 		sc->sc_mix.side_vol = (uint8_t)left;
 		sc->sc_mix.side_mute = (left == 0) ? 1 : 0;
 		dirty = FIFINE_MIX_DIRTY_SIDE_VOL | FIFINE_MIX_DIRTY_SIDE_MUTE;

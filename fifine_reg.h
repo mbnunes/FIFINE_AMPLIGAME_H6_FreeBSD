@@ -100,7 +100,18 @@
 /* Isochronous Transfer Ring Parameters */
 #define FIFINE_NBUFS			2	/* Double-buffered USB transfers */
 #define FIFINE_NFRAMES			8	/* 8ms per USB transfer (FS) */
-#define FIFINE_PCM_BUFSIZE		(32 * 1024)
+/*
+ * 36864 bytes is an exact multiple of every supported 8ms USB transfer size:
+ *  - Play 48kHz 16-bit 2ch (1536 B): 24 blocks
+ *  - Play 48kHz 24-bit 2ch (2304 B): 16 blocks
+ *  - Rec  48kHz 16-bit 1ch ( 768 B): 48 blocks
+ *  - Rec  48kHz 24-bit 1ch (1152 B): 32 blocks
+ *  - Rec  96kHz 16-bit 1ch (1536 B): 24 blocks
+ *  - Rec  96kHz 24-bit 1ch (2304 B): 16 blocks
+ *  - Rec 192kHz 16-bit 1ch (3072 B): 12 blocks
+ *  - Rec 192kHz 24-bit 1ch (4608 B):  8 blocks
+ */
+#define FIFINE_PCM_BUFSIZE		(36 * 1024)
 
 /* HID Byte 0 Button Bitmasks (from 62-byte HID Report Descriptor) */
 #define FIFINE_HID_VOL_UP		0x01	/* Usage 0x0C:0xE9 */
@@ -132,9 +143,11 @@ struct fifine_chan {
 	struct snd_dbuf		*pcm_buf;
 	struct usb_xfer		*xfer[FIFINE_NBUFS];
 	uint8_t			*buf;		/* PCM ring buffer */
-	uint32_t		 bufsize;
+	uint32_t		 buf_maxsize;	/* Allocated size of buf */
+	uint32_t		 bufsize;	/* Active snd_dbuf->bufsize */
 	uint32_t		 ptr;		/* Current byte offset in buf */
 	uint32_t		 rate;		/* Active sample rate (Hz) */
+	uint32_t		 active_rate;	/* Last hardware SET_CUR rate */
 	uint32_t		 format;	/* Active AFMT_* */
 	uint8_t			 alt;		/* Desired USB alt setting */
 	uint8_t			 active_alt;	/* Currently configured alt */
@@ -154,6 +167,7 @@ struct fifine_mixer_state {
 	uint8_t			 mic_mute;	/* 0 or 1 */
 	uint8_t			 side_vol;	/* 0..100 */
 	uint8_t			 side_mute;	/* 0 or 1 */
+	uint8_t			 side_inited;	/* 1 after mixer_init default */
 	uint32_t		 dirty;		/* FIFINE_MIX_DIRTY_* */
 };
 
@@ -179,6 +193,7 @@ struct fifine_softc {
 
 	/* Diagnostics / flags */
 	int			 sc_debug;
+	int			 sc_idle_alt0;
 	int			 sc_detaching;
 };
 

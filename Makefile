@@ -9,7 +9,8 @@ SRCS=	fifine_usb.c fifine_pcm.c
 SRCS+=	bus_if.h device_if.h usb_if.h channel_if.h mixer_if.h opt_usb.h
 
 # Optional: enable extra compiler warnings during development
-CFLAGS+= -Wall -Wextra
+# Note: FreeBSD's DEFINE_CLASS_0 (CHANNEL_DECLARE/MIXER_DECLARE) omits the 'refs' field.
+CFLAGS+= -Wall -Wextra -Wno-missing-field-initializers
 
 load: ${KMOD}.ko
 	kldload ./${KMOD}.ko

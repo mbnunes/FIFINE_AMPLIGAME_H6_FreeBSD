@@ -13,12 +13,11 @@ While FreeBSD ships with the generic `snd_uaudio(4)` driver, `snd_fifine` provid
     - **Headphones (`vol`)** → **Feature Unit 49**: independent Left/Right hardware volume (`-63.00 dB` to `0.00 dB`) and master mute.
     - **Microphone (`mic`)** → **Feature Unit 50**: hardware capture gain (`0.00 dB` to `+31.00 dB`) and mute.
     - **Sidetone / Monitor (`monitor`)** → **Feature Unit 51**: hardware microphone monitoring routed into Mixer Unit 65 (`0.00 dB` to `+31.00 dB`), **muted by default** on attach to avoid unwanted feedback.
-- **Inline Cable HID Buttons + Desktop Volume Sync**:
-  - Claims and polls the headset's HID interface (**Interface 3, EP `0x83`**) for the inline controller buttons: **Volume Up**, **Volume Down**, **Mute**, **Play/Pause**, **Next Track**, **Previous Track**, **Stop**, and **Hook Switch**.
-  - Pressing **Volume +**, **Volume -**, or **Mute** adjusts the hardware Feature Unit immediately (unmuting automatically on Volume +) and emits `FIFINE/HID` `devctl` events carrying the exact `pcm` unit, volume percentage, and mute state.
-  - With the included `devd(8)` rule (`devd/fifine_headset.conf`), `/dev/mixerX` is synchronized automatically via `mixer(8)`, keeping GhostBSD/FreeBSD desktop volume sliders and OSDs (MATE, XFCE, etc.) in sync without double-stepping.
+- **Native Inline Cable Buttons (Volume +, Volume -, Mute, Media) via `usbhid(4)` + `hcons(4)`**:
+  - Leaves the headset's standard HID Consumer Control interface (**Interface 3, EP `0x83`**) unclaimed so FreeBSD's built-in `usbhid(4)` + `hidbus(4)` + `hcons(4)` stack exposes native `evdev` multimedia keys (`KEY_VOLUMEUP`, `KEY_VOLUMEDOWN`, `KEY_MUTE`, `KEY_PLAYPAUSE`, `KEY_NEXTSONG`, `KEY_PREVIOUSSONG`, `KEY_STOPCD`).
+  - Pressing **Volume +**, **Volume -**, **Mute**, or media keys works natively with GhostBSD/FreeBSD desktops (MATE, XFCE, KDE), triggering the desktop volume OSD, updating PulseAudio (which drives `/dev/mixerX` → **Feature Unit 49** via `HW_VOLUME_CTRL`), and controlling media players directly.
 - **Dedicated Device Priority (`BUS_PROBE_SPECIFIC`)**:
-  - Claims `VID 0x3142 / PID 0x0080` with higher probe priority than generic `snd_uaudio` (`BUS_PROBE_GENERIC`) and cleanly owns all four USB interfaces (Audio Control, Playback, Capture, and HID) under a single driver.
+  - Claims `VID 0x3142 / PID 0x0080` with higher probe priority than generic `snd_uaudio` (`BUS_PROBE_GENERIC`) and cleanly owns the three USB Audio interfaces (Audio Control, Playback, and Capture) while letting `usbhid(4)` handle Interface 3.
 - **Exact Audio Formats & Bandwidth Management**:
   - Full-duplex, double-buffered isochronous streaming supporting **16-bit (`S16_LE`)** and **24-bit (`S24_LE`, 3-byte packed)** PCM for both playback (`48 kHz`, stereo) and capture (`48 / 96 / 192 kHz`, mono).
   - Automatically switches streaming interfaces back to **Alt 0 (zero-bandwidth)** when audio stops to release USB bus bandwidth.
@@ -110,6 +109,6 @@ mixer -f /dev/mixerX monitor.volume=0%    # Microphone sidetone level (FU 51)
 sysctl dev.fifine_usb.0
 sudo sysctl dev.fifine_usb.0.sidetone_mute=0   # Enable microphone sidetone
 sudo sysctl dev.fifine_usb.0.sidetone_vol=40   # Set sidetone volume (0..100)
-sudo sysctl dev.fifine_usb.0.hid_buttons=1     # Enable/disable inline HID buttons
+sudo sysctl dev.fifine_usb.0.idle_alt0=0       # Keep Alt 1 active when idle (avoid start/stop pops)
 sudo sysctl dev.fifine_usb.0.debug=1           # Enable verbose dmesg logging
 ```

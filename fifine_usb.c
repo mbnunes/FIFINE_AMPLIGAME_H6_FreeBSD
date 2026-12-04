@@ -5,10 +5,11 @@
  *
  * Manages:
  *  - USB probe/attach/detach on uhub (BUS_PROBE_SPECIFIC > generic uaudio)
- *  - Claiming Audio Control (IF 0), Playback (IF 1), Capture (IF 2), HID (IF 3)
+ *  - Claiming Audio Control (IF 0), Playback (IF 1), and Capture (IF 2);
+ *    leaving HID (IF 3) unclaimed so native usbhid(4) + hcons(4) exposes
+ *    standard evdev multimedia keys to Xorg / MATE / XFCE / PulseAudio
  *  - Double-buffered Isochronous OUT (EP 0x01) & IN (EP 0x82) audio transfers
  *  - UAC 1.0 Control requests (Sampling Frequency, Feature Units 49/50/51)
- *  - HID Interrupt IN (EP 0x83) inline volume/mute/media buttons + devctl
  *  - Child "pcm" device creation for FreeBSD sound(4) / OSS (/dev/dspX)
  */
 
@@ -16,7 +17,6 @@
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/conf.h>
-#include <sys/devctl.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -44,7 +44,6 @@ static device_detach_t	fifine_usb_detach;
 
 static usb_callback_t	fifine_play_callback;
 static usb_callback_t	fifine_rec_callback;
-static usb_callback_t	fifine_hid_callback;
 
 static void		fifine_mix_task_fn(void *arg, int pending);
 static void		fifine_play_cfg_task_fn(void *arg, int pending);
@@ -55,18 +54,6 @@ static const STRUCT_USB_HOST_ID fifine_devs[] = {
 		USB_VPI(FIFINE_VENDOR_ID, FIFINE_PRODUCT_ID, 0),
 		USB_IFACE_CLASS(UICLASS_AUDIO),
 		USB_IFACE_SUBCLASS(UISUBCLASS_AUDIOCONTROL),
-	},
-};
-
-/* HID Interrupt IN transfer configuration (Interface 3, EP 0x83) */
-static const struct usb_config fifine_hid_config[1] = {
-	[0] = {
-		.type = UE_INTERRUPT,
-		.endpoint = FIFINE_EP_HID,
-		.direction = UE_DIR_IN,
-		.bufsize = FIFINE_HID_REPORT_LEN,
-		.flags = { .short_xfer_ok = 1, },
-		.callback = &fifine_hid_callback,
 	},
 };
 
@@ -583,102 +570,6 @@ fifine_chan_stop(struct fifine_softc *sc, struct fifine_chan *ch)
 	FIFINE_UNLOCK(sc);
 }
 
-static void
-fifine_hid_notify(struct fifine_softc *sc, const char *type)
-{
-	char data[64];
-	int pcm_unit;
-
-	pcm_unit = (sc->sc_pcm_dev != NULL) ?
-	    device_get_unit(sc->sc_pcm_dev) : -1;
-
-	snprintf(data, sizeof(data), "pcm=%d vol=%u mute=%u",
-	    pcm_unit, sc->sc_mix.hp_left, sc->sc_mix.hp_mute);
-	devctl_notify("FIFINE", "HID", type, data);
-}
-
-/*
- * HID Inline Controller Callback (Interface 3, EP 0x83 IN Interrupt)
- */
-static void
-fifine_hid_callback(struct usb_xfer *xfer, usb_error_t error)
-{
-	struct fifine_softc *sc = usbd_xfer_softc(xfer);
-	struct usb_page_cache *pc;
-	uint8_t report[FIFINE_HID_REPORT_LEN];
-	uint8_t pressed, btn;
-	int actlen;
-
-	FIFINE_LOCK_ASSERT(sc);
-
-	switch (USB_GET_STATE(xfer)) {
-	case USB_ST_TRANSFERRED:
-		usbd_xfer_status(xfer, &actlen, NULL, NULL, NULL);
-		if (actlen >= 1 && sc->sc_hid_enabled && !sc->sc_detaching) {
-			pc = usbd_xfer_get_frame(xfer, 0);
-			usbd_copy_out(pc, 0, report,
-			    min(actlen, FIFINE_HID_REPORT_LEN));
-
-			btn = report[0];
-			pressed = btn & ~sc->sc_hid_last;
-			sc->sc_hid_last = btn;
-
-			if (pressed & FIFINE_HID_VOL_UP) {
-				sc->sc_mix.hp_left = min(100,
-				    sc->sc_mix.hp_left + 5);
-				sc->sc_mix.hp_right = min(100,
-				    sc->sc_mix.hp_right + 5);
-				sc->sc_mix.hp_mute = 0;
-				fifine_mixer_schedule(sc,
-				    FIFINE_MIX_DIRTY_HP_VOL |
-				    FIFINE_MIX_DIRTY_HP_MUTE);
-				fifine_hid_notify(sc, "VOL_UP");
-			}
-			if (pressed & FIFINE_HID_VOL_DOWN) {
-				sc->sc_mix.hp_left = (sc->sc_mix.hp_left >= 5) ?
-				    sc->sc_mix.hp_left - 5 : 0;
-				sc->sc_mix.hp_right = (sc->sc_mix.hp_right >= 5) ?
-				    sc->sc_mix.hp_right - 5 : 0;
-				fifine_mixer_schedule(sc,
-				    FIFINE_MIX_DIRTY_HP_VOL);
-				fifine_hid_notify(sc, "VOL_DOWN");
-			}
-			if (pressed & FIFINE_HID_MUTE) {
-				sc->sc_mix.hp_mute ^= 1;
-				fifine_mixer_schedule(sc,
-				    FIFINE_MIX_DIRTY_HP_MUTE);
-				fifine_hid_notify(sc, "MUTE");
-			}
-			if (pressed & FIFINE_HID_PLAY_PAUSE)
-				fifine_hid_notify(sc, "PLAY_PAUSE");
-			if (pressed & FIFINE_HID_SCAN_NEXT)
-				fifine_hid_notify(sc, "NEXT");
-			if (pressed & FIFINE_HID_SCAN_PREV)
-				fifine_hid_notify(sc, "PREV");
-			if (pressed & FIFINE_HID_STOP)
-				fifine_hid_notify(sc, "STOP");
-			if (pressed & FIFINE_HID_HOOK_SWITCH)
-				fifine_hid_notify(sc, "HOOK");
-		}
-		/* FALLTHROUGH */
-
-	case USB_ST_SETUP:
-tr_setup:
-		if (sc->sc_detaching)
-			return;
-		usbd_xfer_set_frame_len(xfer, 0, FIFINE_HID_REPORT_LEN);
-		usbd_transfer_submit(xfer);
-		break;
-
-	default:
-		if (error != USB_ERR_CANCELLED && !sc->sc_detaching) {
-			usbd_xfer_set_stall(xfer);
-			goto tr_setup;
-		}
-		break;
-	}
-}
-
 /*
  * Sysctl handlers for sidetone & diagnostics
  */
@@ -746,9 +637,6 @@ fifine_init_sysctls(struct fifine_softc *sc)
 	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "idle_alt0",
 	    CTLFLAG_RW, &sc->sc_idle_alt0, 1,
 	    "Switch streaming interfaces to zero-bandwidth Alt 0 when idle");
-	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "hid_buttons",
-	    CTLFLAG_RW, &sc->sc_hid_enabled, 1,
-	    "Enable inline headset HID volume/mute/media buttons");
 	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "sidetone_mute",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    fifine_sysctl_sidetone_mute, "I",
@@ -785,25 +673,24 @@ fifine_usb_attach(device_t dev)
 {
 	struct usb_attach_arg *uaa = device_get_ivars(dev);
 	struct fifine_softc *sc = device_get_softc(dev);
-	uint8_t hid_iface = FIFINE_IFACE_HID;
-	usb_error_t err;
 
 	device_set_usb_desc(dev);
 
 	sc->sc_dev = dev;
 	sc->sc_udev = uaa->device;
-	sc->sc_hid_enabled = 1;
 	sc->sc_idle_alt0 = 1;
 	sc->sc_detaching = 0;
 
 	mtx_init(&sc->sc_mtx, "fifine_usb", NULL, MTX_DEF);
 
-	/* Claim Playback (IF 1), Capture (IF 2), and HID (IF 3) interfaces */
+	/*
+	 * Claim Playback (IF 1) and Capture (IF 2). Leave HID (IF 3)
+	 * unclaimed so native FreeBSD usbhid(4) + hcons(4) handles the
+	 * inline volume/mute/media buttons via evdev.
+	 */
 	usbd_set_parent_iface(sc->sc_udev, FIFINE_IFACE_PLAY,
 	    uaa->info.bIfaceIndex);
 	usbd_set_parent_iface(sc->sc_udev, FIFINE_IFACE_REC,
-	    uaa->info.bIfaceIndex);
-	usbd_set_parent_iface(sc->sc_udev, FIFINE_IFACE_HID,
 	    uaa->info.bIfaceIndex);
 
 	/* Initialize channel structs */
@@ -848,18 +735,6 @@ fifine_usb_attach(device_t dev)
 	(void)usbd_set_alt_interface_index(sc->sc_udev, FIFINE_IFACE_REC,
 	    FIFINE_ALT_ZERO);
 
-	/* Set up HID interrupt transfer for inline controls */
-	err = usbd_transfer_setup(sc->sc_udev, &hid_iface, &sc->sc_hid_xfer,
-	    fifine_hid_config, 1, sc, &sc->sc_mtx);
-	if (err != USB_ERR_NORMAL_COMPLETION) {
-		device_printf(dev, "warning: HID setup failed (%s), "
-		    "continuing with audio only\n", usbd_errstr(err));
-	} else {
-		FIFINE_LOCK(sc);
-		usbd_transfer_start(sc->sc_hid_xfer);
-		FIFINE_UNLOCK(sc);
-	}
-
 	/* Apply initial hardware mixer state */
 	FIFINE_LOCK(sc);
 	fifine_mixer_schedule(sc, FIFINE_MIX_DIRTY_ALL);
@@ -889,7 +764,7 @@ fifine_usb_attach(device_t dev)
 
 	device_printf(dev,
 	    "Fifine Headset (3142:0080) ready: Play 48kHz 16/24-bit 2ch, "
-	    "Rec 48/96/192kHz 16/24-bit 1ch, HID inline controls\n");
+	    "Rec 48/96/192kHz 16/24-bit 1ch\n");
 
 	return (0);
 }
@@ -919,7 +794,6 @@ fifine_usb_detach(device_t dev)
 	/* Tear down all USB transfers */
 	usbd_transfer_unsetup(sc->sc_play.xfer, FIFINE_NBUFS);
 	usbd_transfer_unsetup(sc->sc_rec.xfer, FIFINE_NBUFS);
-	usbd_transfer_unsetup(&sc->sc_hid_xfer, 1);
 
 	mtx_destroy(&sc->sc_mtx);
 

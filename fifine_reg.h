@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Native FreeBSD / GhostBSD USB Audio + HID driver for:
+ * Native FreeBSD / GhostBSD USB Audio driver for:
  *   Fifine Headset (USB VID 0x3142, PID 0x0080)
  *
  * Hardware descriptors (extracted from live USB 1.10 Full-Speed device):
@@ -24,6 +24,7 @@
  *     - Alt 1: S16_LE,  1ch, 48000 / 96000 / 192000 Hz, wMaxPacketSize = 384
  *     - Alt 2: S24_3LE, 1ch, 48000 / 96000 / 192000 Hz, wMaxPacketSize = 576
  *   Interface 3: HID Consumer/Telephony Controls (EP 0x83 IN Interrupt, 4B)
+ *                (left unclaimed so native usbhid + hcons handles evdev keys)
  */
 
 #ifndef _FIFINE_REG_H_
@@ -182,12 +183,7 @@ struct fifine_softc {
 	struct fifine_chan	 sc_rec;
 	struct fifine_mixer_state sc_mix;
 
-	/* HID interrupt transfer */
-	struct usb_xfer		*sc_hid_xfer;
-	uint8_t			 sc_hid_last;
-	int			 sc_hid_enabled;
-
-	/* Async taskqueue for USB control transfers (mixer / HID actions) */
+	/* Async taskqueue for USB control transfers (mixer / stream config) */
 	struct taskqueue	*sc_tq;
 	struct task		 sc_mix_task;
 
